@@ -973,6 +973,7 @@ impl Config {
                     musl_root: target_musl_root,
                     musl_libdir: target_musl_libdir,
                     wasi_root: target_wasi_root,
+                    qtee_libdir: target_qtee_libdir,
                     qemu_rootfs: target_qemu_rootfs,
                     no_std: target_no_std,
                     codegen_backends: target_codegen_backends,
@@ -1048,6 +1049,7 @@ impl Config {
                 target.musl_root = target_musl_root.map(PathBuf::from);
                 target.musl_libdir = target_musl_libdir.map(PathBuf::from);
                 target.wasi_root = target_wasi_root.map(PathBuf::from);
+                target.qtee_libdir = target_qtee_libdir.map(PathBuf::from);
                 target.qemu_rootfs = target_qemu_rootfs.map(PathBuf::from);
                 target.runner = target_runner;
                 target.sanitizers = target_sanitizers;
@@ -1973,9 +1975,11 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             .unwrap_or(
                 if target.contains("fuchsia")
                     || (target.contains("hexagon") && !target.contains("qurt"))
+                    || target.contains("vega")
                 {
-                    // Fuchsia and Hexagon Linux use in-tree llvm-libunwind.
+                    // Fuchsia, Hexagon Linux and Vega OS use in-tree llvm-libunwind.
                     // Hexagon QuRT uses libc_eh from the Hexagon SDK instead.
+                    // Vega OS has no shared libgcc_s for apps.
                     LlvmLibunwind::InTree
                 } else {
                     LlvmLibunwind::No
