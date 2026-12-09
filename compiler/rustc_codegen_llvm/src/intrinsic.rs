@@ -2,10 +2,7 @@ use std::cmp::Ordering;
 use std::ffi::c_uint;
 use std::{assert_matches, iter, ptr};
 
-use rustc_abi::{
-    AddressSpace, Align, BackendRepr, CVariadicStatus, Float, HasDataLayout, NumScalableVectors,
-    Primitive, Size,
-};
+use rustc_abi::{AddressSpace, Align, BackendRepr, HasDataLayout, NumScalableVectors, Size};
 use rustc_attr_ir::find_attr;
 use rustc_codegen_ssa::RetagInfo;
 use rustc_codegen_ssa::base::{compare_simd_types, wants_msvc_seh, wants_wasm_eh};
@@ -23,7 +20,6 @@ use rustc_middle::mir::{self, BinOp};
 use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt, HasTypingEnv, LayoutOf, TyAndLayout};
 use rustc_middle::ty::offload_meta::OffloadMetadata;
 use rustc_middle::ty::{self, GenericArgs, Instance, Intrinsic, SimdAlign, Ty, TyCtxt};
-use rustc_session::diagnostics::feature_err;
 use rustc_span::{ErrorGuaranteed, Span, Symbol, bug, span_bug, sym};
 use rustc_structures::CrateType;
 use rustc_symbol_mangling::{
@@ -48,7 +44,6 @@ use crate::llvm::{
     self, Attribute, AttributePlace, FunctionSignature, Metadata, Type, TypeKind, Value,
 };
 use crate::type_of::LayoutLlvmExt;
-use crate::va_arg::emit_va_arg;
 
 impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
     fn black_box(&mut self, result: PlaceRef<'tcx, Value<'ll>>, span: Span) {
@@ -116,14 +111,6 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                 // signed-zero ordering non-deterministic.
                 unsafe { llvm::LLVMRustSetNoSignedZeros(call) };
                 call
-            }
-            sym::ptr_mask => {
-                let ptr = args[0].immediate();
-                self.call_intrinsic(
-                    "llvm.ptrmask",
-                    &[self.val_ty(ptr), self.type_isize()],
-                    &[ptr, args[1].immediate()],
-                )
             }
             sym::autodiff => {
                 return codegen_autodiff(self, instance, args, result_layout, result_place);
@@ -196,84 +183,6 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
             ),
             sym::breakpoint | sym::resumable_breakpoint => {
                 self.call_intrinsic("llvm.debugtrap", &[], &[])
-            }
-            sym::va_arg => {
-                let target = &self.cx.tcx.sess.target;
-                let stability = target.supports_c_variadic_definitions();
-                if let CVariadicStatus::Unstable { feature } = stability
-                    && !self.tcx.features().enabled(feature)
-                {
-                    let msg = "C-variadic function definitions on this target are unstable";
-                    feature_err(self.sess(), feature, span, msg).emit();
-                }
-
-                'blk: {
-                    // The backend_repr of x87_f80 is not a scalar, so it needs special-casing.
-                    if result_layout.is_x87_f80(self) {
-                        break 'blk;
-                    }
-
-                    let BackendRepr::Scalar(scalar) = result_layout.backend_repr else {
-                        bug!("the va_arg intrinsic does not support non-scalar types")
-                    };
-
-                    // We reject types that would never be passed as varargs in C because
-                    // they get promoted to a larger type, specifically integers smaller than
-                    // c_int and float type smaller than c_double.
-                    match scalar.primitive() {
-                        Primitive::Pointer(_) => {
-                            // Pointers are always OK.
-                        }
-                        Primitive::Bool => {
-                            let target_c_int = self.cx().sess().target.options.c_int;
-                            // Smaller integer types are automatically promoted and `va_arg`
-                            // should not be called on them.
-                            bug!(
-                                "va_arg got i1 but needs at least c_int (an {})",
-                                target_c_int.int_ty_str(),
-                            );
-                        }
-                        Primitive::Int(integer, _) => {
-                            let target_c_int = self.cx().sess().target.options.c_int;
-                            if integer < target_c_int {
-                                // Smaller integer types are automatically promoted and `va_arg`
-                                // should not be called on them.
-                                bug!(
-                                    "va_arg got {} but needs at least c_int (an {})",
-                                    integer.int_ty_str(),
-                                    target_c_int.int_ty_str(),
-                                );
-                            }
-                        }
-                        Primitive::Float(Float::F16) => {
-                            bug!("the va_arg intrinsic does not support `f16`")
-                        }
-                        Primitive::Float(Float::F16B) => {
-                            bug!("the va_arg intrinsic does not support `f16b`")
-                        }
-                        Primitive::Float(Float::F32) => {
-                            // c_double is actually f32 on avr.
-                            if self.cx().sess().target.arch != Arch::Avr {
-                                bug!("the va_arg intrinsic does not support `f32` on this target")
-                            }
-                        }
-                        Primitive::Float(Float::F64) => {
-                            // 64-bit floats are always OK.
-                        }
-                        Primitive::Float(Float::F128) => {
-                            // Supported on some targets, especially where long double is IEEE f128.
-                        }
-                        Primitive::Float(Float::PpcF128) => {
-                            // Supported on powerpc and powerpc64 targets.
-                        }
-                        Primitive::Float(Float::X87F80) => {
-                            // The user-facing x87_f80 type is accepted above.
-                            bug!("the va_arg intrinsic does not support `x87_f80_raw`")
-                        }
-                    }
-                }
-
-                return emit_va_arg(self, args[0], result_layout, result_place);
             }
 
             sym::volatile_load | sym::unaligned_volatile_load => {
@@ -500,7 +409,7 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                         ty
                     );
                 };
-                let llty = self.type_float_from_ty(*f);
+                let llty = self.type_float_from_ty(f);
                 let llvm_name = match name {
                     sym::copysign => "llvm.copysign",
                     sym::fabs => "llvm.fabs",
@@ -564,7 +473,7 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                         ty
                     );
                 };
-                let llty = self.type_float_from_ty(*f);
+                let llty = self.type_float_from_ty(f);
 
                 // For our floats (that use a radix of 2), scalbn corresponds to ldexp.
                 self.call_intrinsic(
@@ -661,7 +570,7 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                 // must be obeyed by the GPU runtime.
                 // When multiple of these global variables are used by a kernel, the maximum alignment is taken.
                 // See https://github.com/llvm/llvm-project/blob/a271d07488a85ce677674bbe8101b10efff58c95/llvm/lib/Target/AMDGPU/AMDGPULowerModuleLDSPass.cpp#L821
-                let alignment = self.align_of(*inner_ty).bytes() as u32;
+                let alignment = self.align_of(inner_ty).bytes() as u32;
                 unsafe {
                     // FIXME Workaround the above issue by taking maximum alignment if the global existed
                     if tcx.sess.target.arch == Arch::Nvptx64 {
@@ -805,9 +714,9 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                         {
                             let (size, elem_ty) = arg.layout.ty.simd_size_and_type(self.tcx());
                             let elem_ll_ty = match elem_ty.kind() {
-                                ty::Float(f) => self.type_float_from_ty(*f),
-                                ty::Int(i) => self.type_int_from_ty(*i),
-                                ty::Uint(u) => self.type_uint_from_ty(*u),
+                                ty::Float(f) => self.type_float_from_ty(f),
+                                ty::Int(i) => self.type_int_from_ty(i),
+                                ty::Uint(u) => self.type_uint_from_ty(u),
                                 ty::RawPtr(_, _) => self.type_ptr(),
                                 _ => unreachable!(),
                             };
@@ -825,9 +734,9 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
                 {
                     let (size, elem_ty) = result_layout.ty.simd_size_and_type(self.tcx());
                     let elem_ll_ty = match elem_ty.kind() {
-                        ty::Float(f) => self.type_float_from_ty(*f),
-                        ty::Int(i) => self.type_int_from_ty(*i),
-                        ty::Uint(u) => self.type_uint_from_ty(*u),
+                        ty::Float(f) => self.type_float_from_ty(f),
+                        ty::Int(i) => self.type_int_from_ty(i),
+                        ty::Uint(u) => self.type_uint_from_ty(u),
                         ty::RawPtr(_, _) => self.type_ptr(),
                         _ => unreachable!(),
                     };
@@ -929,7 +838,7 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
         let tcx = self.tcx();
 
         let fn_ty = instance.ty(tcx, self.typing_env());
-        let fn_sig = match *fn_ty.kind() {
+        let fn_sig = match fn_ty.kind() {
             ty::FnDef(def_id, args) => tcx.instantiate_bound_regions_with_erased(
                 tcx.fn_sig(def_id).instantiate(tcx, args.no_bound_vars().unwrap()).skip_norm_wip(),
             ),
@@ -1887,7 +1796,7 @@ fn codegen_autodiff<'ll, 'tcx>(
         _ => bug!("invalid args"),
     };
 
-    let fn_diff = match Instance::try_resolve(tcx, bx.cx.typing_env(), *diff_id, diff_args) {
+    let fn_diff = match Instance::try_resolve(tcx, bx.cx.typing_env(), diff_id, diff_args) {
         Ok(Some(instance)) => instance,
         Ok(None) => bug!(
             "could not resolve ({:?}, {:?}) to a specific autodiff instance",
@@ -1950,7 +1859,7 @@ fn codegen_offload<'ll, 'tcx>(
         _ => bug!("invalid offload intrinsic arg"),
     };
 
-    let fn_target = match Instance::try_resolve(tcx, cx.typing_env(), *target_id, target_args) {
+    let fn_target = match Instance::try_resolve(tcx, cx.typing_env(), target_id, target_args) {
         Ok(Some(instance)) => instance,
         Ok(None) => bug!(
             "could not resolve ({:?}, {:?}) to a specific offload instance",
@@ -2534,7 +2443,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
                 ty: in_ty
             });
         };
-        let elem_ty = bx.cx.type_float_from_ty(*f);
+        let elem_ty = bx.cx.type_float_from_ty(f);
 
         let vec_ty = bx.type_vector(elem_ty, in_len);
 
@@ -2587,7 +2496,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
     }
 
     fn llvm_vector_ty<'ll>(cx: &CodegenCx<'ll, '_>, elem_ty: Ty<'_>, vec_len: u64) -> Type<'ll> {
-        let elem_ty = match *elem_ty.kind() {
+        let elem_ty = match elem_ty.kind() {
             ty::Int(v) => cx.type_int_from_ty(v),
             ty::Uint(v) => cx.type_uint_from_ty(v),
             ty::Float(v) => cx.type_float_from_ty(v),
@@ -2646,7 +2555,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
 
         require!(
             matches!(
-                *element_ty1.kind(),
+                element_ty1.kind(),
                 ty::RawPtr(p_ty, _) if p_ty == in_elem && p_ty.kind() == element_ty0.kind()
             ),
             InvalidMonomorphization::ExpectedElementType {
@@ -2748,7 +2657,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
 
         require!(
             matches!(
-                *pointer_ty.kind(),
+                pointer_ty.kind(),
                 ty::RawPtr(p_ty, _) if p_ty == values_elem && p_ty.kind() == values_elem.kind()
             ),
             InvalidMonomorphization::ExpectedElementType {
@@ -2828,7 +2737,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
         // The second argument must be a mutable pointer type matching the element type
         require!(
             matches!(
-                *pointer_ty.kind(),
+                pointer_ty.kind(),
                 ty::RawPtr(p_ty, p_mutbl)
                     if p_ty == values_elem && p_ty.kind() == values_elem.kind() && p_mutbl.is_mut()
             ),
@@ -2911,7 +2820,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
 
         require!(
             matches!(
-                *element_ty1.kind(),
+                element_ty1.kind(),
                 ty::RawPtr(p_ty, p_mutbl)
                     if p_ty == in_elem && p_mutbl.is_mut() && p_ty.kind() == element_ty0.kind()
             ),
@@ -3389,7 +3298,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
             | sym::simd_funnel_shr
     ) {
         let vec_ty = bx.cx.type_vector(
-            match *in_elem.kind() {
+            match in_elem.kind() {
                 ty::Int(i) => bx.cx.type_int_from_ty(i),
                 ty::Uint(i) => bx.cx.type_uint_from_ty(i),
                 _ => return_error!(InvalidMonomorphization::UnsupportedOperation {
@@ -3469,7 +3378,7 @@ fn generic_simd_intrinsic<'ll, 'tcx>(
         let lhs = args[0].immediate();
         let rhs = args[1].immediate();
         let is_add = name == sym::simd_saturating_add;
-        let (signed, elem_ty) = match *in_elem.kind() {
+        let (signed, elem_ty) = match in_elem.kind() {
             ty::Int(i) => (true, bx.cx.type_int_from_ty(i)),
             ty::Uint(i) => (false, bx.cx.type_uint_from_ty(i)),
             _ => {
