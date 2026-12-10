@@ -745,7 +745,8 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
                             live,
                         );
                     }
-                    StatementKind::StorageLive(_)
+                    StatementKind::StorageAlloc(_)
+                    | StatementKind::StorageLive(_)
                     | StatementKind::StorageDead(_)
                     | StatementKind::Coverage(_)
                     | StatementKind::Intrinsic(_)
@@ -1185,7 +1186,9 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
         let tcx = self.tcx;
 
         for (index, statements) in self.assignments.into_iter_enumerated() {
-            if statements.is_empty() {
+            // Only dead accesses are reported below, and most places have none,
+            // so skip them early.
+            if statements.values().all(|access| access.live) {
                 continue;
             }
 
@@ -1563,6 +1566,7 @@ impl DefUse {
 
             PlaceContext::NonUse(
                 NonUseContext::StorageLive
+                | NonUseContext::StorageAlloc
                 | NonUseContext::StorageDead
                 | NonUseContext::AscribeUserTy(_)
                 | NonUseContext::BackwardIncompatibleDropHint

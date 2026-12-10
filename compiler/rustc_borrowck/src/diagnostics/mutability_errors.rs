@@ -5,7 +5,7 @@ use hir::{ExprKind, Param};
 use rustc_abi::FieldIdx;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::{Applicability, Diag};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, BindingMode, ByRef, Expr, Node};
 use rustc_middle::hir::place::PlaceBase;
@@ -402,7 +402,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                                     }
                                 }
 
-                                let typeck = tcx.typeck(expr.hir_id.owner.def_id);
+                                let typeck = tcx.typeck(self.mir_def_id());
                                 is_deref_coerced =
                                     typeck.expr_adjustments(expr).iter().any(|adj| {
                                         matches!(adj.kind, ty::adjustment::Adjust::Deref(_))
@@ -680,6 +680,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty: Ty<'tcx>,
                 suggested: bool,
                 infcx: &'a rustc_infer::infer::InferCtxt<'tcx>,
+                body_def_id: LocalDefId,
             }
 
             impl<'tcx> Visitor<'tcx> for SuggestIndexOperatorAlternativeVisitor<'_, '_, 'tcx> {
@@ -743,8 +744,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         && (expr.span == self.assign_span || place.span == self.assign_span)
                     {
                         // val[index] = rv;
-                        let index_ty =
-                            self.infcx.tcx.typeck(val.hir_id.owner.def_id).expr_ty(index);
+                        let index_ty = self.infcx.tcx.typeck(self.body_def_id).expr_ty(index);
 
                         let (borrowed_prefix, borrowed_index);
 
@@ -888,6 +888,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty,
                 suggested: false,
                 infcx: self.infcx,
+                body_def_id: local_def_id,
             };
             v.visit_body(body);
             if !v.suggested {
@@ -1113,7 +1114,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     // We have `for _ in iter.read_only_iter()`, try to
                     // suggest `for _ in iter.mutable_iter()` instead.
                     let opt_suggestions = tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(expr.hir_id)
                         .and_then(|def_id| tcx.impl_of_assoc(def_id))
                         .map(|def_id| tcx.associated_items(def_id))
@@ -1371,7 +1372,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     let res = self
                         .infcx
                         .tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(cur_expr.hir_id)
                         .and_then(|def_id| self.infcx.tcx.impl_of_assoc(def_id))
                         .map(|def_id| self.infcx.tcx.associated_items(def_id))
@@ -1655,11 +1656,11 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     if let hir::ExprKind::MethodCall(segment, _rcvr, [], span) = expr.kind
                         && segment.ident.name == sym::clone
                     {
-                        err.span_help(
+                        err.span_label(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone`, so this call clones \
-                                             the reference `{ty}`",
+                                "`{}` doesn't implement `Clone`, so this call clones the reference \
+                                 `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1689,9 +1690,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         err.span_help(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone` because its \
-                                             implementations trait bounds could not be met, so \
-                                             this call clones the reference `{ty}`",
+                                "`{}` doesn't implement `Clone` because its implementations trait \
+                                 bounds could not be met, so this call clones the reference `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1722,14 +1722,14 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 }
             }
         }
-        let (changing, span, sugg) = match local.ty {
-            Some(ty) => ("changing", ty.span, sugg_str),
-            None => ("specifying", local.pat.span.shrink_to_hi(), format!(": {sugg_str}")),
+        let Some(ty) = local.ty else {
+            err.span_context(local.pat.span);
+            return;
         };
         err.span_suggestion_verbose(
-            span,
-            format!("consider {changing} this binding's type"),
-            sugg,
+            ty.span,
+            format!("consider changing this binding's type"),
+            sugg_str,
             Applicability::HasPlaceholders,
         );
     }
@@ -1768,16 +1768,16 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
             return false;
         };
         match closure_parent.kind {
-            ExprKind::MethodCall(method, _, _, _) => self
+            ExprKind::MethodCall(_, _, _, _) => self
                 .infcx
                 .tcx
-                .typeck(method.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .type_dependent_def_id(closure_parent.hir_id)
                 .is_some_and(|def_id| !def_id.is_local()),
             ExprKind::Call(func, _) => self
                 .infcx
                 .tcx
-                .typeck(func.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .node_type_opt(func.hir_id)
                 .and_then(|ty| match ty.kind() {
                     ty::FnDef(def_id, _) => Some(def_id),
